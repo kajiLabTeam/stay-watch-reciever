@@ -27,7 +27,9 @@ def _cmd_scan(args: argparse.Namespace) -> None:
 def _cmd_post(_: argparse.Namespace) -> None:
     from stay_watch import poster
 
-    poster.post_and_clear()
+    status = poster.post_and_clear()
+    if not (200 <= status < 300):
+        raise SystemExit(1)
 
 
 def _cmd_clear(_: argparse.Namespace) -> None:

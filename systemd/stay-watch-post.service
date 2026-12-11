@@ -9,5 +9,7 @@ Type=oneshot
 WorkingDirectory=__REPO_DIR__
 EnvironmentFile=__REPO_DIR__/.env
 ExecStart=__REPO_DIR__/.venv/bin/python -m stay_watch post
-ExecStartPost=-/usr/bin/hciconfig hci0 down
-ExecStartPost=-/usr/bin/hciconfig hci0 up
+# 以前は POST のたびに hciconfig hci0 down/up していたが、スキャン中の down で
+# 内蔵 Bluetooth の UART 通信が壊れ、最長70分受信できなくなる原因だったため廃止。
+# 不調時の復旧は scan 側のウォッチドッグが行う。
+TimeoutStartSec=240

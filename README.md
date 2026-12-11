@@ -15,7 +15,30 @@ scripts/install.sh セットアップスクリプト
 | Timer | 周期 | 内容 |
 | --- | --- | --- |
 | `stay-watch-scan.timer` | 70 秒間隔 | `python -m stay_watch scan -t 60` で BLE スキャン → DB 蓄積 |
-| `stay-watch-post.timer` | 5 分間隔 | `python -m stay_watch post` で集計 → サーバ POST、その後 `hciconfig hci0 down/up` |
+| `stay-watch-post.timer` | 5 分間隔 | `python -m stay_watch post` で集計 → サーバ POST |
+
+### Bluetooth のウォッチドッグ
+
+以前は POST のたびに `hciconfig hci0 down/up` していましたが、廃止しました。
+Raspberry Pi 3 の内蔵 Bluetooth は UART 接続で、スキャン中に down すると UART 上の HCI 通信が壊れ
+（カーネルログに `Frame reassembly failed`）、チップが最長70分応答しなくなっていたためです。
+
+代わりに、スキャンの後で受信状況を確認し、不調のときだけ段階的に復旧します。
+
+- 受信したアドバタイズが0件のスキャンを「不調」とみなす（周囲には常に BLE 機器があるため）
+- 不調が `WATCHDOG_FAILURE_THRESHOLD`（既定2）回続くたびに、1段ずつ強い手段で復旧する
+  1. hci が DOWN なら up（UP なのに受信できていなければ 2 へ）
+  2. ドライバ（`hci_uart_bcm`）の unbind/bind でチップを再初期化
+  3. Pi の再起動（`WATCHDOG_ALLOW_REBOOT=true` のときのみ。`WATCHDOG_REBOOT_MIN_INTERVAL` 秒に1回まで）
+- 正常なスキャンが1回あれば段階は0に戻る
+- POST にはスキャンの健全性（`scanCount`: 受信できたスキャン数、`advCount`: 受信アドバタイズ数）を含める
+
+ログの確認:
+
+```bash
+journalctl -u stay-watch-scan.service --no-pager | grep -E "\[watchdog\]|\[bluetooth\]"
+journalctl -k --no-pager | grep -E "Frame reassembly|tx timeout"
+```
 
 ## セットアップ (Raspberry Pi)
 
@@ -52,4 +75,13 @@ make enable     # 自動起動有効化
 make disable    # 自動起動無効化
 make list       # timer 一覧
 make logs       # service ログを tail
+```
+
+## テスト
+
+bluepy・hciconfig・sysfs を偽物に差し替えた単体テストがあり、実機なしで動きます。
+
+```bash
+pip install pytest python-dotenv requests
+python -m pytest tests/ -q
 ```
