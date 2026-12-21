@@ -33,6 +33,13 @@ for unit in "${UNITS[@]}"; do
     sudo chmod 644 "$SYSTEMD_DIR/$unit"
 done
 
+# journal を永続化する（既定では再起動で消え、Bluetooth 障害の調査ができなかったため）
+if [[ ! -d /var/log/journal ]]; then
+    sudo mkdir -p /var/log/journal
+    sudo systemd-tmpfiles --create --prefix /var/log/journal
+    sudo systemctl restart systemd-journald
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now stay-watch-scan.timer stay-watch-post.timer
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import signal
+import sys
 
 from stay_watch import db
 from stay_watch.config import (
@@ -27,7 +29,9 @@ def _cmd_scan(args: argparse.Namespace) -> None:
 def _cmd_post(_: argparse.Namespace) -> None:
     from stay_watch import poster
 
-    poster.post_and_clear()
+    status = poster.post_and_clear()
+    if not (200 <= status < 300):
+        raise SystemExit(1)
 
 
 def _cmd_clear(_: argparse.Namespace) -> None:
@@ -55,6 +59,10 @@ def main() -> None:
 
     p_clear = sub.add_parser("clear", help="delete all rows from users table")
     p_clear.set_defaults(func=_cmd_clear)
+
+    # systemd のタイムアウトで止められる (SIGTERM) ときも finally を実行させる。
+    # ハードリセットの unbind 後に bind し直す処理が中断されないようにするため。
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
     args = parser.parse_args()
     args.func(args)
