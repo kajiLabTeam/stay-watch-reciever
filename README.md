@@ -26,7 +26,11 @@ Raspberry Pi 3 の内蔵 Bluetooth は UART 接続で、スキャン中に down 
 代わりに、スキャンの後で受信状況を確認し、不調のときだけ段階的に復旧します。
 
 - 受信したアドバタイズが0件のスキャンを「不調」とみなす（周囲には常に BLE 機器があるため）
-- 不調が `WATCHDOG_FAILURE_THRESHOLD`（既定2）回続くたびに、1段ずつ強い手段で復旧する
+- 不調が `WATCHDOG_FAILURE_THRESHOLD`（既定2）回続いたら、1段ずつ強い手段で復旧する。
+  復旧しても戻らない間は、次の復旧までの間隔を 2→4→8→16 スキャンと倍々に広げる
+  （上限 `WATCHDOG_MAX_BACKOFF_SCANS`。BLE 機器が少ない部屋で受信0件が続いても、unbind/bind を連発しない）
+- 1回の復旧は `WATCHDOG_RECOVERY_BUDGET`（既定60秒）以内に打ち切る（`TimeoutStartSec=180` に収めるため）
+- unbind の後は、中断されても必ず bind し直す。外れたままのデバイスを見つけたら bind し直す
   1. hci が DOWN なら up（UP なのに受信できていなければ 2 へ）
   2. ドライバ（`hci_uart_bcm`）の unbind/bind でチップを再初期化
   3. Pi の再起動（`WATCHDOG_ALLOW_REBOOT=true` のときのみ。`WATCHDOG_REBOOT_MIN_INTERVAL` 秒に1回まで）

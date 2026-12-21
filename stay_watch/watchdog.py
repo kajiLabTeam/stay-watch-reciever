@@ -51,6 +51,16 @@ def _log(msg: str) -> None:
     print(f"[watchdog] {msg}", file=sys.stderr, flush=True)
 
 
+def required_failures(recovery_attempts: int) -> int:
+    """次の復旧までに必要な連続不調スキャン数。復旧しても戻らない間は倍々に広げる。
+
+    BLE 機器が少ない部屋で受信0件が続く場合や、ハードリセットでも戻らない場合に、
+    短い間隔で unbind/bind を繰り返さないため（2, 4, 8, 16, 16, ... スキャン）。
+    """
+    n = config.WATCHDOG_FAILURE_THRESHOLD * (2 ** recovery_attempts)
+    return min(n, max(config.WATCHDOG_MAX_BACKOFF_SCANS, config.WATCHDOG_FAILURE_THRESHOLD))
+
+
 def plan(s: State, healthy: bool, now: float) -> int | None:
     """状態を更新し、実行すべき復旧段階を返す（不要なら None）。"""
     if healthy:
@@ -59,7 +69,7 @@ def plan(s: State, healthy: bool, now: float) -> int | None:
         return None
 
     s.consecutive_failures += 1
-    if s.consecutive_failures < config.WATCHDOG_FAILURE_THRESHOLD:
+    if s.consecutive_failures < required_failures(s.recovery_attempts):
         return None
 
     # 復旧を試みたら、次の判定まで再び THRESHOLD 回のスキャンを待つ
@@ -77,16 +87,21 @@ def plan(s: State, healthy: bool, now: float) -> int | None:
 
 
 def recover(level: int, hci: int) -> bool:
-    if level == LEVEL_UP:
-        if bluetooth.is_up(hci):
-            _log(f"hci{hci} is UP but not receiving; escalating to hard reset")
-            return bluetooth.hard_reset(hci, config.BT_SERDEV_DRIVER_DIR)
-        _log(f"hci{hci} is DOWN; bringing it up")
-        return bluetooth.bring_up(hci) or bluetooth.hard_reset(
-            hci, config.BT_SERDEV_DRIVER_DIR
+    deadline = time.monotonic() + config.WATCHDOG_RECOVERY_BUDGET
+
+    def hard() -> bool:
+        return bluetooth.hard_reset(
+            hci, config.BT_SERDEV_DRIVER_DIR, config.BT_SERDEV_DEVICES_DIR, deadline
         )
+
+    if level == LEVEL_UP:
+        if bluetooth.is_up(hci, deadline):
+            _log(f"hci{hci} is UP but not receiving; escalating to hard reset")
+            return hard()
+        _log(f"hci{hci} is DOWN; bringing it up")
+        return bluetooth.bring_up(hci, deadline) or hard()
     if level == LEVEL_HARD_RESET:
-        return bluetooth.hard_reset(hci, config.BT_SERDEV_DRIVER_DIR)
+        return hard()
     if level == LEVEL_REBOOT:
         bluetooth.reboot()
         return True

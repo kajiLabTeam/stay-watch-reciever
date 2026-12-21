@@ -19,12 +19,17 @@ ANDROID = "8ebc2114-4abd-0000-0000-ff0100000001"  # 36文字
 def sw(tmp_path, monkeypatch):
     monkeypatch.setenv("STAY_WATCH_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setenv("ROOM_ID", "1")
-    drv = tmp_path / "hci_uart_bcm"
-    drv.mkdir()
+    drv = tmp_path / "drivers" / "hci_uart_bcm"
+    drv.mkdir(parents=True)
     for f in ("bind", "unbind", "uevent"):
         (drv / f).write_text("")
-    (drv / "serial0-0").symlink_to(tmp_path)
+    devs = tmp_path / "devices"
+    (devs / "serial0").mkdir(parents=True)      # コントローラ（対象外）
+    (devs / "serial0-0").mkdir()                # Bluetooth チップ
+    (drv / "serial0-0").symlink_to(devs / "serial0-0")
+    (devs / "serial0-0" / "driver").symlink_to(drv)
     monkeypatch.setenv("BT_SERDEV_DRIVER_DIR", str(drv))
+    monkeypatch.setenv("BT_SERDEV_DEVICES_DIR", str(devs))
 
     btle = types.ModuleType("bluepy.btle")
 
@@ -44,11 +49,10 @@ def sw(tmp_path, monkeypatch):
 
     for name in [m for m in list(sys.modules) if m.startswith("stay_watch")]:
         del sys.modules[name]
-    m = types.SimpleNamespace(btle=btle, drv=drv)
+    m = types.SimpleNamespace(btle=btle, drv=drv, devs=devs)
     for name in ("config", "db", "bluetooth", "watchdog", "scanner", "poster"):
         setattr(m, name, importlib.import_module(f"stay_watch.{name}"))
     m.db.init_db()
-    monkeypatch.setattr(m.bluetooth.time, "sleep", lambda s: None)
     return m
 
 
@@ -56,34 +60,57 @@ class FakeAdapter:
     """hciconfig と unbind/bind の振る舞いを再現する。
 
     wedged=True の間は up が `Connection timed out (110)` で失敗し続ける（2026-12-10 の障害）。
-    unbind/bind（チップの再初期化）で wedged が解消する。
+    hang=True の間は hciconfig が戻らない（タイムアウトするまで待たされる）。
+    unbind/bind（チップの再初期化）で wedged/hang が解消する。
+    sysfs の bind 状態はファイルシステム上のシンボリックリンクで再現する。
     """
 
-    def __init__(self, sw, monkeypatch, up=True, wedged=False):
-        self.up, self.wedged, self.calls = up, wedged, []
-        self.unbinds = []
+    def __init__(self, sw, monkeypatch, up=True, wedged=False, hang=False):
+        self.sw = sw
+        self.up, self.wedged, self.hang, self.calls = up, wedged, hang, []
+        self.unbinds, self.binds, self.reboots = [], [], 0
+        self.clock = 0.0
         monkeypatch.setattr(sw.bluetooth, "_hciconfig", self.hciconfig)
-        drv = sw.drv
-        real_write = type(drv / "bind").write_text
+        monkeypatch.setattr(sw.bluetooth, "reboot", self.reboot)
+        # 時間は偽の時計で進める（sleep とタイムアウト待ちで進む）
+        monkeypatch.setattr(sw.bluetooth.time, "monotonic", lambda: self.clock)
+        monkeypatch.setattr(sw.watchdog.time, "monotonic", lambda: self.clock)
+        monkeypatch.setattr(sw.bluetooth.time, "sleep", self.sleep)
+        real_write = type(sw.drv / "bind").write_text
+        adapter = self
 
         def write_text(path, data, *a, **k):
-            if path.name == "unbind":
-                self.unbinds.append(data)
-                self.up = False
-            elif path.name == "bind":
-                self.wedged = False
-                self.up = True  # bluetoothd が自動で up にするケース
+            if path.parent == sw.drv and path.name in ("bind", "unbind"):
+                getattr(adapter, "_" + path.name)(data)
             return real_write(path, data, *a, **k)
 
-        monkeypatch.setattr(type(drv / "bind"), "write_text", write_text)
-        self.reboots = 0
-        monkeypatch.setattr(sw.bluetooth, "reboot", self.reboot)
+        monkeypatch.setattr(type(sw.drv / "bind"), "write_text", write_text)
+
+    def sleep(self, s):
+        self.clock += s
+
+    def _unbind(self, dev):
+        self.unbinds.append(dev)
+        (self.sw.drv / dev).unlink()
+        (self.sw.devs / dev / "driver").unlink()
+        self.up = False
+
+    def _bind(self, dev):
+        self.binds.append(dev)
+        (self.sw.drv / dev).symlink_to(self.sw.devs / dev)
+        (self.sw.devs / dev / "driver").symlink_to(self.sw.drv)
+        self.wedged = self.hang = False
+        self.up = True  # bluetoothd が自動で up にするケース
 
     def reboot(self):
         self.reboots += 1
 
-    def hciconfig(self, args, timeout=15):
+    def hciconfig(self, args, timeout=5):
         self.calls.append(" ".join(args))
+        if self.hang:
+            self.clock += timeout
+            return None  # TimeoutExpired 相当
+        self.clock += 0.05
         if args[-1] == "up":
             if self.wedged:
                 return subprocess.CompletedProcess(
@@ -244,18 +271,24 @@ def test_up_but_deaf_goes_straight_to_hard_reset(sw, monkeypatch):
     assert not any(c.endswith(" up") for c in adapter.calls)
 
 
-def test_escalation_without_reboot_repeats_hard_reset(sw, monkeypatch):
+def test_backoff_when_recovery_does_not_help(sw, monkeypatch):
+    """BLE 機器が少ない部屋・ハードリセットで戻らない場合に、unbind/bind を短い間隔で繰り返さない。"""
     adapter = FakeAdapter(sw, monkeypatch, up=True)
-    # ハードリセットしても受信できない状態が続く
-    monkeypatch.setattr(sw.bluetooth, "hard_reset", lambda *a, **k: adapter.unbinds.append("x") or False)
+    calls = []
+    monkeypatch.setattr(sw.bluetooth, "hard_reset", lambda *a, **k: calls.append(1) or False)
     fake_scanner(sw, **WEDGED_SCAN)
-    for _ in range(8):
+    at = []
+    for i in range(1, 63):
+        before = len(calls)
         sw.scanner.scan_to_db(1)
-    assert len(adapter.unbinds) == 4  # 2スキャンごとに1回
+        if len(calls) > before:
+            at.append(i)
+    # 必要な連続不調: 2, 4, 8, 16, 16, ... スキャン
+    assert at == [2, 6, 14, 30, 46, 62]
     assert adapter.reboots == 0
 
 
-def test_reboot_is_opt_in_and_rate_limited(sw, monkeypatch):
+def test_backoff_delays_escalation(sw, monkeypatch):
     adapter = FakeAdapter(sw, monkeypatch, up=True)
     monkeypatch.setattr(sw.config, "WATCHDOG_ALLOW_REBOOT", True)
     monkeypatch.setattr(sw.bluetooth, "hard_reset", lambda *a, **k: False)
@@ -269,9 +302,66 @@ def test_reboot_is_opt_in_and_rate_limited(sw, monkeypatch):
         with sw.db.connect() as c:
             sw.db.record_scan(c, result.healthy, result.adv_count)
         levels.append(sw.watchdog.after_scan(result.healthy, 0, now=t + i * 70))
+    # 間隔は 2, 4, 8 スキャン（i=1, 5）… 10回では 1段目と2段目まで
+    assert [l for l in levels if l] == [1, 2]
+    assert adapter.reboots == 0
+
+
+def test_reboot_after_hard_resets_fail_and_rate_limited(sw, monkeypatch):
+    adapter = FakeAdapter(sw, monkeypatch, up=True)
+    monkeypatch.setattr(sw.config, "WATCHDOG_ALLOW_REBOOT", True)
+    monkeypatch.setattr(sw.config, "WATCHDOG_MAX_BACKOFF_SCANS", 2)  # 間隔を固定して段階だけ見る
+    monkeypatch.setattr(sw.bluetooth, "hard_reset", lambda *a, **k: False)
+    levels = [sw.watchdog.after_scan(False, 0, now=1_000_000.0 + i * 70) for i in range(10)]
     assert [l for l in levels if l] == [1, 2, 3, 2, 2]
     assert adapter.reboots == 1  # 6時間以内の2回目の再起動はしない
 
 
-def test_find_serdev_ignores_control_files(sw):
-    assert sw.bluetooth.find_serdev(sw.drv) == "serial0-0"
+def test_find_device_ignores_controller_and_control_files(sw):
+    assert sw.bluetooth.find_device(sw.drv, sw.devs) == ("serial0-0", True)
+
+
+def test_unbound_device_is_rebound(sw, monkeypatch):
+    """unbind 後に kill されて外れたままでも、次の復旧で bind し直して戻ること。"""
+    adapter = FakeAdapter(sw, monkeypatch, up=False, wedged=True)
+    adapter._unbind("serial0-0")  # 外れたまま
+    adapter.unbinds.clear()
+    assert sw.bluetooth.find_device(sw.drv, sw.devs) == ("serial0-0", False)
+    fake_scanner(sw, **WEDGED_SCAN)
+    sw.scanner.scan_to_db(1)
+    sw.scanner.scan_to_db(1)
+    assert adapter.unbinds == [] and adapter.binds == ["serial0-0"]
+    assert adapter.up
+
+
+def test_rebind_happens_even_if_interrupted(sw, monkeypatch):
+    """unbind の直後に SIGTERM（SystemExit）が来ても bind し直すこと。"""
+    adapter = FakeAdapter(sw, monkeypatch, up=True)
+
+    def interrupted_sleep(s):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(sw.bluetooth.time, "sleep", interrupted_sleep)
+    with pytest.raises(SystemExit):
+        sw.bluetooth.hard_reset(0, sw.drv, sw.devs)
+    assert adapter.unbinds == ["serial0-0"] and adapter.binds == ["serial0-0"]
+    assert sw.bluetooth.find_device(sw.drv, sw.devs) == ("serial0-0", True)
+
+
+def test_recovery_respects_deadline_when_hciconfig_hangs(sw, monkeypatch):
+    """hciconfig が戻らなくても、復旧は WATCHDOG_RECOVERY_BUDGET 内に終わること。"""
+    adapter = FakeAdapter(sw, monkeypatch, up=True, hang=True)
+    monkeypatch.setattr(sw.bluetooth, "hard_reset", lambda *a, **k: False)  # 再初期化しても戻らない想定
+    start = adapter.clock
+    sw.watchdog.recover(sw.watchdog.LEVEL_UP, 0)
+    assert adapter.clock - start <= sw.config.WATCHDOG_RECOVERY_BUDGET
+
+
+def test_hard_reset_wait_loop_stops_at_deadline(sw, monkeypatch):
+    adapter = FakeAdapter(sw, monkeypatch, up=True)
+    # bind しても固まったまま（hciconfig が毎回タイムアウト）
+    real_bind = adapter._bind
+    adapter._bind = lambda dev: (real_bind(dev), setattr(adapter, "hang", True))
+    deadline = adapter.clock + 60
+    assert sw.bluetooth.hard_reset(0, sw.drv, sw.devs, deadline) is False
+    assert adapter.clock <= deadline + 0.01

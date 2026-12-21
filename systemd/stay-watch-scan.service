@@ -11,5 +11,5 @@ EnvironmentFile=__REPO_DIR__/.env
 ExecStartPre=__REPO_DIR__/.venv/bin/python -m stay_watch init
 ExecStart=__REPO_DIR__/.venv/bin/python -m stay_watch scan -t 60
 # oneshot は既定で起動タイムアウトが無く、bluepy がハングすると以後スキャンが止まるため上限を設ける
-# (スキャン60秒 + ウォッチドッグの復旧最大約40秒 + 余裕)
-TimeoutStartSec=150
+# (スキャン60秒 + bluepy の終了処理 + ウォッチドッグの復旧上限60秒 + 余裕)
+TimeoutStartSec=180
